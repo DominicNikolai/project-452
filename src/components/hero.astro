@@ -1,0 +1,310 @@
+<div id="loading">Loading Example Video...</div>
+<input type="file" id="fileInput" accept="video/*" />
+
+<style is:global>
+  body {
+    margin: 0;
+    overflow: hidden;
+    background-color: #000;
+    color: #fff;
+    font-family: sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+  #loading {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    font-size: 1.2rem;
+    pointer-events: none;
+    transition: opacity 0.5s ease;
+    text-shadow: 0 2px 4px rgba(0, 0, 0, 0.8);
+    z-index: 10;
+  }
+  #fileInput {
+    display: none;
+  }
+</style>
+
+<script>
+  import {
+    HalfFloatType,
+    LinearFilter,
+    Mesh,
+    OrthographicCamera,
+    PlaneGeometry,
+    RGBAFormat,
+    Scene,
+    ShaderMaterial,
+    Vector2,
+    VideoTexture,
+    WebGLRenderTarget,
+    WebGLRenderer,
+  } from 'three';
+  import GUI from 'lil-gui';
+  import { baseUrl } from '@/utils/functions';
+
+  let camera: OrthographicCamera;
+  let scene: Scene;
+  let renderer: WebGLRenderer;
+  let quad: Mesh;
+  let feedbackMaterial: ShaderMaterial;
+  let outputMaterial: ShaderMaterial;
+  let renderTargetA: WebGLRenderTarget;
+  let renderTargetB: WebGLRenderTarget;
+  let video: HTMLVideoElement;
+  let videoTexture: VideoTexture;
+
+  const filterModes: Record<string, number> = {
+    'All Pixels': 0,
+    'Light Pixels': 1,
+    'Dark Pixels': 2,
+    'Red Colors': 3,
+    'Blue Colors': 4,
+    'Green Colors': 5,
+  };
+
+  const params = {
+    Fade: 0.92,
+    Stagger: -0.011,
+    Intensity: 1.0,
+    FilterMode: 'All Pixels',
+    ImportVideo: (): void =>
+      document.querySelector<HTMLInputElement>('#fileInput')!.click(),
+  };
+
+  init();
+  animate();
+
+  function init(): void {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+
+    renderer = new WebGLRenderer({ antialias: false });
+    renderer.setSize(width, height);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    scene = new Scene();
+
+    const rtParams = {
+      minFilter: LinearFilter,
+      magFilter: LinearFilter,
+      format: RGBAFormat,
+      type: HalfFloatType,
+    };
+
+    renderTargetA = new WebGLRenderTarget(width, height, rtParams);
+    renderTargetB = new WebGLRenderTarget(width, height, rtParams);
+
+    video = document.createElement('video');
+    video.crossOrigin = 'anonymous';
+    video.loop = true;
+    video.muted = true;
+    video.playsInline = true;
+    video.autoplay = true;
+    video.src = baseUrl('/assets/sintel.mp4');
+
+    videoTexture = new VideoTexture(video);
+    videoTexture.minFilter = LinearFilter;
+    videoTexture.magFilter = LinearFilter;
+    videoTexture.format = RGBAFormat;
+
+    video.addEventListener('loadedmetadata', () => {
+      document.querySelector<HTMLElement>('#loading')!.style.opacity = '0';
+      video.play();
+      if (feedbackMaterial) {
+        feedbackMaterial.uniforms.uVideoResolution.value.set(
+          video.videoWidth,
+          video.videoHeight,
+        );
+      }
+    });
+
+    document
+      .querySelector<HTMLInputElement>('#fileInput')!
+      .addEventListener('change', (e: Event) => {
+        const file = (e.target as HTMLInputElement).files?.[0];
+        if (file) {
+          const url = URL.createObjectURL(file);
+          video.removeAttribute('crossorigin');
+          video.src = url;
+          video.load();
+          video.play();
+
+          const loadingIndicator =
+            document.querySelector<HTMLElement>('#loading')!;
+          loadingIndicator.innerText = 'Loading Local Video...';
+          loadingIndicator.style.opacity = '1';
+        }
+      });
+
+    const vertexShader = `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position, 1.0);
+      }
+    `;
+
+    const feedbackFragmentShader = `
+      uniform sampler2D tVideo;
+      uniform sampler2D tPrevious;
+      uniform float uFade;
+      uniform float uStagger;
+      uniform float uIntensity;
+      uniform int uFilterMode;
+      uniform vec2 uResolution;
+      uniform vec2 uVideoResolution;
+
+      varying vec2 vUv;
+
+      vec2 getCoverUv(vec2 uv, vec2 res, vec2 texRes) {
+        float screenAspect = res.x / res.y;
+        float texAspect = texRes.x / texRes.y;
+        vec2 scale = vec2(1.0);
+
+        if (screenAspect > texAspect) {
+          scale.y = texAspect / screenAspect;
+        } else {
+          scale.x = screenAspect / texAspect;
+        }
+
+        return (uv - 0.5) * scale + 0.5;
+      }
+
+      void main() {
+        vec2 coverUv = getCoverUv(vUv, uResolution, uVideoResolution);
+        vec4 currentFrame = vec4(0.0);
+
+        if (coverUv.x >= 0.0 && coverUv.x <= 1.0 && coverUv.y >= 0.0 && coverUv.y <= 1.0) {
+          currentFrame = texture2D(tVideo, coverUv) * uIntensity;
+        }
+
+        vec2 staggeredUv = vUv + (vUv - 0.5) * uStagger;
+        vec4 previousFrame = texture2D(tPrevious, staggeredUv);
+        vec4 finalColor = currentFrame;
+
+        if (uFilterMode == 0) {
+          finalColor = mix(currentFrame, previousFrame, uFade);
+        } else if (uFilterMode == 1) {
+          finalColor = max(currentFrame, previousFrame * uFade);
+        } else if (uFilterMode == 2) {
+          vec4 darkTrail = clamp(previousFrame + vec4(1.0 - uFade), 0.0, 1.0);
+          finalColor = min(currentFrame, darkTrail);
+        } else {
+          float maxChannel = max(max(previousFrame.r, previousFrame.g), previousFrame.b);
+          vec3 prevNorm = previousFrame.rgb / (maxChannel + 0.0001);
+          float mask = 0.0;
+          if (uFilterMode == 3) {
+            mask = smoothstep(0.1, 0.4, prevNorm.r - max(prevNorm.g, prevNorm.b));
+          } else if (uFilterMode == 4) {
+            mask = smoothstep(0.1, 0.4, prevNorm.b - max(prevNorm.r, prevNorm.g));
+          } else if (uFilterMode == 5) {
+            mask = smoothstep(0.1, 0.4, prevNorm.g - max(prevNorm.r, prevNorm.b));
+          }
+          mask *= smoothstep(0.02, 0.1, maxChannel);
+          vec4 trailResult = max(currentFrame, previousFrame * uFade);
+          finalColor = mix(currentFrame, trailResult, mask);
+        }
+
+        gl_FragColor = vec4(finalColor.rgb, 1.0);
+      }
+    `;
+
+    feedbackMaterial = new ShaderMaterial({
+      uniforms: {
+        tVideo: { value: videoTexture },
+        tPrevious: { value: renderTargetA.texture },
+        uFade: { value: params.Fade },
+        uStagger: { value: params.Stagger },
+        uIntensity: { value: params.Intensity },
+        uFilterMode: { value: filterModes[params.FilterMode] },
+        uResolution: { value: new Vector2(width, height) },
+        uVideoResolution: { value: new Vector2(1920, 1080) },
+      },
+      vertexShader: vertexShader,
+      fragmentShader: feedbackFragmentShader,
+    });
+
+    const outputFragmentShader = `
+      uniform sampler2D tDiffuse;
+      varying vec2 vUv;
+      void main() {
+        gl_FragColor = texture2D(tDiffuse, vUv);
+      }
+    `;
+
+    outputMaterial = new ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: renderTargetB.texture },
+      },
+      vertexShader: vertexShader,
+      fragmentShader: outputFragmentShader,
+    });
+
+    quad = new Mesh(new PlaneGeometry(2, 2), feedbackMaterial);
+    scene.add(quad);
+
+    const gui = new GUI();
+    gui.title('Motion Trail Settings');
+
+    gui
+      .add(params, 'FilterMode', Object.keys(filterModes))
+      .name('Apply Effect To')
+      .onChange((v: string) => {
+        feedbackMaterial.uniforms.uFilterMode.value = filterModes[v];
+      });
+    gui
+      .add(params, 'Fade', 0.5, 0.99, 0.01)
+      .name('Trail Fade Amount')
+      .onChange((v: number) => (feedbackMaterial.uniforms.uFade.value = v));
+    gui
+      .add(params, 'Stagger', -0.05, 0.05, 0.001)
+      .name('Stagger (Zoom)')
+      .onChange((v: number) => (feedbackMaterial.uniforms.uStagger.value = v));
+    gui
+      .add(params, 'Intensity', 0.0, 2.0, 0.1)
+      .name('Video Intensity')
+      .onChange(
+        (v: number) => (feedbackMaterial.uniforms.uIntensity.value = v),
+      );
+    gui.add(params, 'ImportVideo').name('Import Local Video');
+
+    window.addEventListener('resize', onWindowResize);
+  }
+
+  function onWindowResize(): void {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+
+    renderer.setSize(width, height);
+    renderTargetA.setSize(width, height);
+    renderTargetB.setSize(width, height);
+
+    feedbackMaterial.uniforms.uResolution.value.set(width, height);
+  }
+
+  function animate(): void {
+    requestAnimationFrame(animate);
+
+    quad.material = feedbackMaterial;
+    feedbackMaterial.uniforms.tPrevious.value = renderTargetA.texture;
+    renderer.setRenderTarget(renderTargetB);
+    renderer.render(scene, camera);
+
+    quad.material = outputMaterial;
+    outputMaterial.uniforms.tDiffuse.value = renderTargetB.texture;
+    renderer.setRenderTarget(null);
+    renderer.render(scene, camera);
+
+    const temp = renderTargetA;
+    renderTargetA = renderTargetB;
+    renderTargetB = temp;
+  }
+</script>
